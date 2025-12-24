@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "module description"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "description"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "安心分享"
+    },
+    {
+      "name": "net_permission_reason",
+      "value": "用于转换分享链接"
+    },
+    {
+      "name": "paste_permission_reason",
+      "value": "用于获取分享链接"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "routerMap": [
+    {
+      "name": "History",
+      "pageSourceFile": "src/main/ets/pages/History.ets",
+      "buildFunction": "HistoryPageBuilder"
+    },
+    {
+      "name": "About",
+      "pageSourceFile": "src/main/ets/pages/About.ets",
+      "buildFunction": "AboutPageBuilder"
+    }
+  ]
+}
