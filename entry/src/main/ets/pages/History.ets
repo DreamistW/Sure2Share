@@ -1,10 +1,16 @@
-import { pasteboard, BusinessError } from '@kit.BasicServicesKit';
-import { DatabaseUtil } from '../util/DatabaseUtil';
 import { HistoryItem } from '../model/historyModel';
-import { systemShare } from '@kit.ShareKit';
-import { uniformTypeDescriptor } from '@kit.ArkData';
-import { common } from '@kit.AbilityKit';
 import { getShareLink } from '../util/ParseLink';
+import { HistoryRepository } from '../util/HistoryRepository';
+import { copyText, shareText } from '../util/SystemActionUtil';
+import {
+  getHistoryPlatform,
+  getPlatformLabel,
+  PLATFORM_ALL,
+  PLATFORM_FILTER_OPTIONS,
+  PlatformOption
+} from '../util/PlatformClassifier';
+import { UserSettingsUtil } from '../util/UserSettingsUtil';
+import { common } from '@kit.AbilityKit';
 
 @Builder
 export function HistoryPageBuilder() {
@@ -15,30 +21,32 @@ export function HistoryPageBuilder() {
 struct History {
   pathStack: NavPathStack = new NavPathStack();
   @State searchText: string = '';
+  @State selectedPlatform: string = PLATFORM_ALL;
+  @State longPressCopyOnlyLink: boolean = false;
   @State historyList: HistoryItem[] = [];
   @State filteredList: HistoryItem[] = [];
-  private dbUtil: DatabaseUtil = DatabaseUtil.getInstance();
+  private historyRepository: HistoryRepository = new HistoryRepository();
+  private platformOptions: PlatformOption[] = PLATFORM_FILTER_OPTIONS;
 
   async aboutToAppear() {
+    await this.loadLongPressCopySetting();
     await this.loadHistory();
   }
 
-  // 从数据库加载历史记录
+  async loadLongPressCopySetting() {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.longPressCopyOnlyLink = await UserSettingsUtil.getLongPressCopyOnlyLink(context);
+    } catch (err) {
+      console.error(`Failed to load long press copy setting. Error: ${JSON.stringify(err)}`);
+    }
+  }
+
+  // 文本条件交给数据库查询，平台条件再基于结果做内存筛选。
   async loadHistory() {
     try {
-      const results = await this.dbUtil.queryHistoryBySearch(this.searchText);
-      const historyItems: HistoryItem[] = [];
-      for (let i = 0; i < results.length; i++) {
-        const row = results[i];
-        const item: HistoryItem = {
-          id: row.id as string,
-          content: row.content as string,
-          timestamp: row.timestamp as number
-        };
-        historyItems.push(item);
-      }
-      this.historyList = historyItems;
-      this.filteredList = this.historyList;
+      this.historyList = await this.historyRepository.search(this.searchText);
+      this.applyPlatformFilter();
     } catch (err) {
       console.error(`Failed to load history. Error: ${JSON.stringify(err)}`);
       this.getUIContext().getPromptAction().showToast({
@@ -47,7 +55,7 @@ struct History {
     }
   }
 
-  // 格式化时间
+  // 一周内使用相对时间，较早记录退回固定月日以保持列表紧凑。
   formatTime(timestamp: number): string {
     const date = new Date(timestamp);
     const now = new Date();
@@ -69,39 +77,77 @@ struct History {
     }
   }
 
-  // 搜索过滤
+  // 搜索条件变化后重查数据库，确保列表仍遵守仓储层的倒序规则。
   async onSearchChange(value: string) {
     this.searchText = value;
-    await this.loadHistory(); // 从数据库重新加载搜索结果
+    await this.loadHistory();
   }
 
-  // 复制功能
-  copyLink(text: string) {
+  applyPlatformFilter() {
+    if (this.selectedPlatform === PLATFORM_ALL) {
+      this.filteredList = this.historyList;
+      return;
+    }
+
+    const result: HistoryItem[] = [];
+    for (let i = 0; i < this.historyList.length; i++) {
+      const item = this.historyList[i];
+      if (getHistoryPlatform(item.content) === this.selectedPlatform) {
+        result.push(item);
+      }
+    }
+    this.filteredList = result;
+  }
+
+  onPlatformTagClick(platformId: string) {
+    // 再次点击已选平台等价于清除筛选，“全部”标签自身不执行反选。
+    if (this.selectedPlatform === platformId && platformId !== PLATFORM_ALL) {
+      this.clearPlatformFilter();
+      return;
+    }
+
+    this.selectedPlatform = platformId;
+    this.applyPlatformFilter();
+  }
+
+  clearPlatformFilter() {
+    this.selectedPlatform = PLATFORM_ALL;
+    this.applyPlatformFilter();
+  }
+
+  getEmptyText(): string {
+    if (this.selectedPlatform === PLATFORM_ALL) {
+      return '暂无历史记录';
+    }
+    return `暂无${getPlatformLabel(this.selectedPlatform)}历史记录`;
+  }
+
+  async copyLink(text: string) {
     if (text == "") {
       this.getUIContext().getPromptAction().showToast({
         message: `请先转换分享链接`
       });
       return;
     }
-    let pasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
-    const systemPasteboard: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
-    systemPasteboard.setData(pasteData).catch((err: BusinessError) => {
-      console.error(`Failed to set paste data. Code is ${err.code}, message is ${err.message}.`);
+    try {
+      await copyText(text);
       this.getUIContext().getPromptAction().showToast({
-        message: `复制失败, 错误信息: ${err.message}}`
+        message: `复制成功`
       });
-      return;
-    });
-    this.getUIContext().getPromptAction().showToast({
-      message: `复制成功`
-    });
+    } catch (err) {
+      const error = err as Error;
+      console.error(`Failed to set paste data. Message is ${error.message}.`);
+      this.getUIContext().getPromptAction().showToast({
+        message: `复制失败, 错误信息: ${error.message}`
+      });
+    }
   }
 
-  // 删除功能
   async deleteItem(item: HistoryItem) {
     try {
-      await this.dbUtil.deleteData('history', item.id);
-      await this.loadHistory(); // 重新加载历史记录
+      await this.historyRepository.delete(item.id);
+      // 删除后重新查询，避免手工同步搜索和平台筛选下的两份列表。
+      await this.loadHistory();
       this.getUIContext().getPromptAction().showToast({
         message: '删除成功'
       });
@@ -113,35 +159,45 @@ struct History {
     }
   }
 
-  shareLink(text: string, shareLink: boolean) {
+  async shareLink(text: string, shareLink: boolean) {
     if (text == "") {
       this.getUIContext().getPromptAction().showToast({
         message: `请先转换分享链接`
       });
       return;
     }
-    let shareData: systemShare.SharedData = new systemShare.SharedData({
-      utd: shareLink ? uniformTypeDescriptor.UniformDataType.HYPERLINK : uniformTypeDescriptor.UniformDataType.TEXT,
-      content: text
-    });
-    let controller: systemShare.ShareController = new systemShare.ShareController(shareData);
-    let uiContext: UIContext = this.getUIContext();
-    let context: common.UIAbilityContext = uiContext.getHostContext() as common.UIAbilityContext;
-    controller.show(context, {
-      selectionMode: systemShare.SelectionMode.SINGLE,
-      previewMode: systemShare.SharePreviewMode.DETAIL
-    }).catch((err: BusinessError) => {
-      console.error(`Failed to show share panel. Code is ${err.code}, message is ${err.message}.`);
+    try {
+      await shareText(this.getUIContext(), text, shareLink);
+    } catch (err) {
+      const error = err as Error;
+      console.error(`Failed to show share panel. Message is ${error.message}.`);
       this.getUIContext().getPromptAction().showToast({
-        message: `分享失败, 错误信息: ${err.message}}`
+        message: `分享失败, 错误信息: ${error.message}`
       });
-    })
+    }
+  }
+
+  async copyLongPressContent(content: string) {
+    // 操作前重读偏好，使关于页刚修改的设置无需重建历史页即可生效。
+    await this.loadLongPressCopySetting();
+    if (!this.longPressCopyOnlyLink) {
+      await this.copyLink(content);
+      return;
+    }
+
+    const link = await getShareLink(content);
+    if (link === '') {
+      this.getUIContext().getPromptAction().showToast({
+        message: '没有发现分享链接'
+      });
+      return;
+    }
+    await this.copyLink(link);
   }
 
   build() {
     NavDestination() {
       Column() {
-        // 搜索栏
         Search({
           value: this.searchText,
           placeholder: '搜索历史记录'
@@ -157,7 +213,19 @@ struct History {
             bottom: 12
           })
 
-        // 历史记录列表
+        Scroll() {
+          Row() {
+            ForEach(this.platformOptions, (option: PlatformOption) => {
+              this.PlatformFilterTag(option);
+            }, (option: PlatformOption) => option.id)
+          }
+          .padding({ left: 16, right: 16 })
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+        .margin({ bottom: 8 })
+
         if (this.filteredList.length > 0) {
           List({ space: 8 }) {
             ForEach(this.filteredList, (item: HistoryItem) => {
@@ -166,7 +234,9 @@ struct History {
               }
               .swipeAction({
                 end: {
-                  builder: this.ActionBuilder.bind(this, item),
+                  builder: () => {
+                    this.ActionBuilder(item);
+                  },
                 },
                 edgeEffect: SwipeEdgeEffect.None
               })
@@ -176,7 +246,7 @@ struct History {
           .layoutWeight(1)
         } else {
           Column() {
-            Text('暂无历史记录')
+            Text(this.getEmptyText())
               .fontSize(16)
               .fontColor('#999999')
           }
@@ -191,7 +261,35 @@ struct History {
     .title('历史记录')
   }
 
-  // 历史记录项构建器
+  @Builder
+  PlatformFilterTag(option: PlatformOption) {
+    Row() {
+      Text(option.label)
+        .fontSize(14)
+        .fontColor(this.selectedPlatform === option.id ? '#FFFFFF' : '#333333')
+
+      if (this.selectedPlatform === option.id && option.id !== PLATFORM_ALL) {
+        Text('×')
+          .fontSize(16)
+          .fontColor('#FFFFFF')
+          .fontWeight(FontWeight.Bold)
+          .margin({ left: 6 })
+      }
+    }
+    .padding({
+      left: 12,
+      right: this.selectedPlatform === option.id && option.id !== PLATFORM_ALL ? 10 : 12,
+      top: 6,
+      bottom: 6
+    })
+    .borderRadius(16)
+    .backgroundColor(this.selectedPlatform === option.id ? '#007DFF' : '#F2F3F5')
+    .margin({ right: 8 })
+    .onClick(() => {
+      this.onPlatformTagClick(option.id);
+    })
+  }
+
   @Builder
   HistoryItemBuilder(item: HistoryItem) {
     Row() {
@@ -204,12 +302,18 @@ struct History {
           .width('100%')
           .padding({ right: 12 })
 
-        Text(this.formatTime(item.timestamp))
-          .fontSize(12)
-          .fontColor('#999999')
-          .margin({ top: 8 })
-          .align(Alignment.Start)
+        Row() {
+          Text(this.formatTime(item.timestamp))
+            .fontSize(12)
+            .fontColor('#999999')
+
+          Text(getPlatformLabel(getHistoryPlatform(item.content)))
+            .fontSize(12)
+            .fontColor('#007DFF')
+            .margin({ left: 12 })
+        }
           .width('100%')
+          .margin({ top: 8 })
       }
       .alignItems(HorizontalAlign.Start)
       .width('100%')
@@ -223,9 +327,14 @@ struct History {
     .width('100%')
     .borderRadius(8)
     .margin({ left: 16, right: 16 })
+    .gesture(
+      LongPressGesture()
+        .onAction(() => {
+          this.copyLongPressContent(item.content);
+        })
+    )
   }
 
-  // 滑动操作构建器
   @Builder
   ActionBuilder(item: HistoryItem) {
     Column() {
@@ -284,4 +393,3 @@ struct History {
     .height('100%')
   }
 }
-

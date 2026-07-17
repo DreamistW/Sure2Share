@@ -2,7 +2,7 @@ import { relationalStore } from "@kit.ArkData";
 import { BusinessError } from "@kit.BasicServicesKit";
 import { Context } from "@kit.AbilityKit";
 
-// 关系型数据库操作类
+// 统一持有加密 RDB 实例，并以初始化 Promise 作为所有异步读写的就绪屏障。
 export class DatabaseUtil {
   private static instance: DatabaseUtil;
   private static store: relationalStore.RdbStore | null = null;
@@ -11,6 +11,7 @@ export class DatabaseUtil {
   public static getInstance(): DatabaseUtil {
     if (DatabaseUtil.instance == null) {
       console.log(`DatabaseUtil is not initialized`);
+      DatabaseUtil.instance = new DatabaseUtil();
     }
     return DatabaseUtil.instance;
   }
@@ -21,6 +22,7 @@ export class DatabaseUtil {
       securityLevel: relationalStore.SecurityLevel.S4,
       encrypt: true
     }
+    // 并发初始化复用同一 Promise，避免重复打开数据库；建表在连接就绪后执行。
     if (!DatabaseUtil.initPromise) {
       DatabaseUtil.instance = new DatabaseUtil();
       DatabaseUtil.initPromise = new Promise((resolve, reject) => {
@@ -35,11 +37,11 @@ export class DatabaseUtil {
         });
       });
     }
-    DatabaseUtil.getInstance().createTables();
-    return DatabaseUtil.initPromise;
+    await DatabaseUtil.initPromise;
+    await DatabaseUtil.getInstance().createTables();
   }
 
-  // 创建数据表
+  // 建表失败仅记录日志，不阻断 Ability 启动；后续仓储操作仍会按数据库错误失败。
   async createTables(): Promise<void> {
     const createHistoryTableSql = `
       CREATE TABLE IF NOT EXISTS history (
@@ -57,11 +59,12 @@ export class DatabaseUtil {
     }
   }
 
-  // 生成唯一ID
+  // 时间戳加随机尾缀用于降低同毫秒写入的主键碰撞概率。
   generateId(): string {
     return `${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
   }
 
+  // 底层回调统一转换为 Promise；未完成 init 或 store 缺失时禁止静默执行。
   async executeSql(sql: string): Promise<boolean> {
     await DatabaseUtil.initPromise;
     return new Promise((resolve, reject) => {
@@ -134,7 +137,8 @@ export class DatabaseUtil {
         DatabaseUtil.store.delete(predicates, (err, rows) => {
           if (err) {
             console.log(`Delete from ${table} failed, message is ${err.message}`);
-            resolve();
+            reject(err);
+            return;
           }
           console.log(`Deleted from ${table}, row count: ${rows}`);
           DatabaseUtil.store?.commit();
@@ -156,7 +160,8 @@ export class DatabaseUtil {
         DatabaseUtil.store.delete(predicates, (err, rows) => {
           if (err) {
             console.log(`Delete from ${table} failed, message is ${err.message}`);
-            resolve();
+            reject(err);
+            return;
           }
           console.log(`Deleted from ${table}, row count: ${rows}`);
           DatabaseUtil.store?.commit();
@@ -169,6 +174,7 @@ export class DatabaseUtil {
     })
   }
 
+  // 查询结果必须在关闭 ResultSet 前复制为 ValuesBucket，避免游标资源跨层泄漏。
   async queryAllData(table: string): Promise<relationalStore.ValuesBucket[]> {
     await DatabaseUtil.initPromise;
     return new Promise((resolve, reject) => {
@@ -179,6 +185,7 @@ export class DatabaseUtil {
           if (err) {
             console.log(`Query ${table} failed, message is ${err.message}`);
             reject(err);
+            return;
           } else {
             console.log(`Query from ${table}, row count: ${resultSet.rowCount}`);
             while (resultSet.goToNextRow()) {
@@ -195,6 +202,7 @@ export class DatabaseUtil {
     })
   }
 
+  // 未命中记录时返回空 ValuesBucket，调用方需以字段缺失判断“无结果”。
   async querySingleRow(table: string, id: string): Promise<relationalStore.ValuesBucket> {
     await DatabaseUtil.initPromise;
     return new Promise((resolve, reject) => {
@@ -206,6 +214,7 @@ export class DatabaseUtil {
           if (err) {
             console.log(`Query ${table} failed, message is ${err.message}`);
             reject(err);
+            return;
           } else {
             console.log(`Query from ${table}, row count: ${resultSet.rowCount}}`);
             if (resultSet.goToNextRow()) {
@@ -243,7 +252,7 @@ export class DatabaseUtil {
     return result;
   }
 
-  // 根据搜索条件查询历史记录
+  // 空白搜索表示全部记录；所有结果始终按时间倒序，供历史页直接展示。
   async queryHistoryBySearch(searchText: string): Promise<relationalStore.ValuesBucket[]> {
     await DatabaseUtil.initPromise;
     return new Promise((resolve, reject) => {
@@ -252,12 +261,13 @@ export class DatabaseUtil {
       if (searchText && searchText.trim() !== '') {
         predicates.contains('content', searchText);
       }
-      predicates.orderByDesc('timestamp'); // 按时间倒序排列
+      predicates.orderByDesc('timestamp');
       if (DatabaseUtil.store != null) {
         DatabaseUtil.store.query(predicates, async (err, resultSet) => {
           if (err) {
             console.log(`Query history failed, message: ${err.message}`);
             reject(err);
+            return;
           } else {
             console.log(`Query from history, row count: ${resultSet.rowCount}`);
             while (resultSet.goToNextRow()) {
